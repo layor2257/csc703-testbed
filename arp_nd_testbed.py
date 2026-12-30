@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""CSC 703 testbed: ARP (IPv4) vs IPv6 Neighbour Discovery on Linux network namespaces joined by a Linux bridge.
+
+Run as root on a disposable Linux machine (it creates and deletes namespaces and a bridge called brx):
+    sudo python3 arp_nd_testbed.py <output_dir>
+Needs: iproute2, iputils-ping, tcpdump, python3-scapy.
+
+Metrics (see Section 4.3 of the paper):
+  M1 resolution latency  = RTT of first ping with empty neighbour caches minus RTT of an immediate second ping
+  M2 control bytes       = frame lengths of one ARP / ND exchange captured on the sender
+  M3 load on uninvolved hosts while h0 resolves every other host once:
+       frames arriving at an observer's interface, and NS processed by its ICMPv6 stack (Icmp6InNeighborSolicits)
+  M5 start-up            = time for a new IPv6 address to leave the tentative (DAD) state; IPv4 time to first reply
+  M6 spoofing exposure   = does one forged ARP reply / Neighbour Advertisement change the victim's cache, and how fast;
+                           repeated with a static (permanent) entry as the mitigation. Isolated namespaces only.
+"""
+import json, os, random, re, statistics, subprocess, sys, time
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "results"
+os.makedirs(OUT, exist_ok=True)
+BR = "brx"
+random.seed(2026)
+DEVNULL = subprocess.DEVNULL
+
+
+def sh(cmd, check=True):
+    r = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"FAILED: {cmd}\n{r.stderr}")
+    return r.stdout
+
+
+def ns(h, cmd, check=True):
+    return sh(f"ip netns exec {h} {cmd}", check=check)
+
+
+def ip4(i): return f"10.0.{i // 250}.{i % 250 + 1}"
+def ip6(i): return f"fd00::{i + 1:x}"
+
+
+def teardown():
+    for tok in sh("ip netns list", check=False).split():
+        if re.fullmatch(r"(h|dad)\d+", tok):
+            sh(f"ip netns del {tok}", check=False)
+    sh(f"ip link del {BR}", check=False)
+    time.sleep(0.5)
+
+
+def add_host(name, idx_link, v6_addr=None, v4_addr=None, dad=False):
+    sh(f"ip netns add {name}")
+    sh(f"ip link add v{idx_link} type veth peer name eth0 netns {name}")
+    sh(f"ip link set v{idx_link} master {BR} up")
+    if not dad:
+        ns(name, "sysctl -qw net.ipv6.conf.all.accept_dad=0 net.ipv6.conf.default.accept_dad=0 net.ipv6.conf.eth0.accept_dad=0")
+    ns(name, "sysctl -qw net.ipv6.conf.eth0.router_solicitations=0")
+    ns(name, "ip link set lo up")
+    ns(name, "ip link set eth0 up")
+    if v4_addr: ns(name, f"ip addr add {v4_addr}/16 dev eth0")
+    if v6_addr: ns(name, f"ip -6 addr add {v6_addr}/64 dev eth0" + ("" if dad else " nodad"))
+
+
+def setup(n, snooping):
+    teardown()
+    sh(f"ip link add {BR} type bridge")
+    sh(f"ip link set {BR} type bridge multicast_snooping {snooping}")
+    if snooping:
+        sh(f"ip link set {BR} type bridge mcast_querier 1")
+    sh(f"ip link set {BR} up")
+    for i in range(n):
+        add_host(f"h{i}", i, v6_addr=ip6(i), v4_addr=ip4(i))
+    time.sleep(3)
+
+
+def mac(h):
+    return re.search(r"([0-9a-f]{2}(?::[0-9a-f]{2}){5})", ns(h, "ip -br link show eth0")).group(1)
+
+
+def flush(h, v6):
+    ns(h, f"ip {'-6' if v6 else '-4'} neigh flush dev eth0", check=False)
+
+
+def ping(h, target, v6, wait=2):
+    out = ns(h, f"ping {'-6' if v6 else '-4'} -c1 -W{wait} {target}", check=False)
+    m = re.search(r"time=([\d.]+) ms", out)
+    return float(m.group(1)) if m else None
+
+
+def summary(xs):
+    xs = [x for x in xs if x is not None]
+    if not xs:
+        return {"n": 0}
+    s = sorted(xs)
+    sd = statistics.stdev(xs) if len(xs) > 1 else 0.0
+    return {"n": len(xs), "mean": statistics.mean(xs), "sd": sd, "median": statistics.median(xs),
+            "p95": s[min(len(s) - 1, int(round(0.95 * (len(s) - 1))))], "min": s[0], "max": s[-1],
+            "ci95": 1.96 * sd / len(xs) ** 0.5}
+
+
+def capture_start(h, path, filt, inbound=False):
+    args = ["ip", "netns", "exec", h, "tcpdump", "-i", "eth0", "-p", "-n", "-U", "-w", path]
+    if inbound: args[6:6] = ["-Q", "in"]
+    p = subprocess.Popen(args + [filt], stdout=DEVNULL, stderr=DEVNULL)
+    time.sleep(1.0)
+    return p
+
+
+def capture_stop(p):
+    time.sleep(0.5); p.terminate(); p.wait()
+
+
+def read_pcap(path):
+    return sh(f"tcpdump -r {path} -n -e 2>/dev/null", check=False).splitlines()
+
+
+def snmp6(h, key):
+    m = re.search(rf"^{key}\s+(\d+)", ns(h, "cat /proc/net/snmp6"), flags=re.M)
+    return int(m.group(1)) if m else 0
+
+
+# ---------------------------------------------------------------- M1 latency
+def m1_latency(n, trials=100):
+    res = {}
+    for v6 in (False, True):
+        cold, warm, diff = [], [], []
+        for _ in range(trials):
+            t = random.randrange(1, n)
+            flush("h0", v6); flush(f"h{t}", v6)
+            target = ip6(t) if v6 else ip4(t)
+            c = ping("h0", target, v6); w = ping("h0", target, v6)
+            cold.append(c); warm.append(w)
+            if c is not None and w is not None: diff.append(c - w)
+        res["ND" if v6 else "ARP"] = {"cold_ms": summary(cold), "warm_ms": summary(warm),
+                                      "resolution_ms": summary(diff),
+                                      "failures": sum(1 for c in cold if c is None)}
+    return res
+
+
+# ---------------------------------------------------------------- M2 bytes
+def m2_bytes():
+    out = {}
+    for v6 in (False, True):
+        path = f"/tmp/m2_{'nd' if v6 else 'arp'}.pcap"
+        flush("h0", v6); flush("h1", v6)
+        p = capture_start("h0", path, "icmp6 or arp")
+        ping("h0", ip6(1) if v6 else ip4(1), v6)
+        capture_stop(p)
+        lines = read_pcap(path)
+        pick = (lambda l: "neighbor solicitation" in l or "neighbor advertisement" in l) if v6 else (lambda l: "ARP," in l)
+        frames = []
+        for l in lines:
+            if pick(l):
+                m = re.search(r"length (\d+):", l)
+                kind = ("NS" if "solicitation" in l else "NA") if v6 else ("request" if "Request" in l else "reply")
+                frames.append({"kind": kind, "length": int(m.group(1)) if m else None})
+        out["ND" if v6 else "ARP"] = frames
+    return out
+
+
+# ---------------------------------------------------------------- M3 load on uninvolved hosts
+def m3_load(n, observers=(1, 2, 3)):
+    res = {}
+    for v6 in (False, True):
+        flush("h0", v6)
+        for o in observers: flush(f"h{o}", v6)
+        before = {o: snmp6(f"h{o}", "Icmp6InNeighborSolicits") for o in observers}
+        caps = {o: capture_start(f"h{o}", f"/tmp/m3_{o}.pcap", "icmp6 or arp", inbound=True) for o in observers}
+        fails = 0
+        for t in range(1, n):
+            if ping("h0", ip6(t) if v6 else ip4(t), v6, wait=1) is None: fails += 1
+        for p in caps.values(): capture_stop(p)
+        per = {}
+        for o in observers:
+            lines = read_pcap(f"/tmp/m3_{o}.pcap")
+            if v6:
+                arriving = sum(1 for l in lines if "neighbor solicitation" in l)
+                processed = snmp6(f"h{o}", "Icmp6InNeighborSolicits") - before[o]
+            else:
+                arriving = sum(1 for l in lines if "ARP," in l and "Request" in l)
+                processed = arriving          # every ARP broadcast is passed to arp_rcv
+            per[f"h{o}"] = {"requests_arriving": arriving, "requests_processed_by_stack": processed}
+        res["ND" if v6 else "ARP"] = {"per_observer": per, "ping_failures": fails, "targets": n - 1}
+    return res
+
+
+# ---------------------------------------------------------------- M5 start-up / DAD
+def m5_startup(trials=20):
+    dad_ms, v4_ms = [], []
+    for k in range(trials):
+        h = f"dad{k}"
+        add_host(h, 9000 + k, v6_addr=None, v4_addr=None, dad=True)
+        time.sleep(2.5)                                    # let link-local DAD finish first
+        t0 = time.monotonic()
+        ns(h, f"ip -6 addr add fd00::f{k:03x}/64 dev eth0")
+        while ns(h, "ip -6 addr show dev eth0 tentative", check=False).strip():
+            if time.monotonic() - t0 > 10: break
+            time.sleep(0.005)
+        dad_ms.append((time.monotonic() - t0) * 1000)
+        t1 = time.monotonic()
+        ns(h, f"ip addr add 10.0.200.{k + 1}/16 dev eth0")
+        ok = ping(h, ip4(1), False, wait=2)
+        v4_ms.append((time.monotonic() - t1) * 1000 if ok is not None else None)
+        sh(f"ip netns del {h}", check=False)
+    return {"ipv6_dad_ms": summary(dad_ms), "ipv4_first_reply_ms": summary(v4_ms),
+            "note": "Polling interval 5 ms plus process start-up; values include measurement overhead."}
+
+
+# ---------------------------------------------------------------- M6 spoofing
+SCAPY_ARP = ("from scapy.all import Ether,ARP,sendp; "
+             "sendp(Ether(dst='{vm}',src='{am}')/ARP(op=2,psrc='{sip}',hwsrc='{am}',pdst='{vip}',hwdst='{vm}'),iface='eth0',verbose=0)")
+SCAPY_NA = ("from scapy.all import Ether,IPv6,ICMPv6ND_NA,ICMPv6NDOptDstLLAddr,sendp; "
+            "sendp(Ether(dst='{vm}',src='{am}')/IPv6(src='{sip}',dst='{vip}',hlim=255)/"
+            "ICMPv6ND_NA(tgt='{sip}',R=0,S=0,O=1)/ICMPv6NDOptDstLLAddr(lladdr='{am}'),iface='eth0',verbose=0)")
+
+
+def m6_spoof(trials=20):
+    victim, real, attacker = "h1", 2, "h9"
+    vm, am, rm = mac(victim), mac(attacker), mac(f"h{real}")
+    res = {}
+    for v6 in (False, True):
+        fam = "-6" if v6 else "-4"
+        sip, vip = (ip6(real), ip6(1)) if v6 else (ip4(real), ip4(1))
+        for static in (False, True):
+            hits, delays = 0, []
+            for _ in range(trials):
+                ns(victim, f"ip {fam} neigh del {sip} dev eth0", check=False)
+                if static:
+                    ns(victim, f"ip {fam} neigh replace {sip} lladdr {rm} dev eth0 nud permanent")
+                else:
+                    ping(victim, sip, v6)
+                time.sleep(1.5)                            # past the ARP locktime (1 s default)
+                code = (SCAPY_NA if v6 else SCAPY_ARP).format(vm=vm, am=am, sip=sip, vip=vip)
+                t0 = time.monotonic()
+                ns(attacker, f"python3 -c \"{code}\"")
+                poisoned = False
+                while time.monotonic() - t0 < 2.0:
+                    if am in ns(victim, f"ip {fam} neigh show {sip} dev eth0", check=False):
+                        poisoned = True; break
+                    time.sleep(0.005)
+                if poisoned:
+                    hits += 1; delays.append((time.monotonic() - t0) * 1000)
+            res[f"{'ND' if v6 else 'ARP'}_{'static_entry' if static else 'default'}"] = {
+                "poisoned": hits, "trials": trials, "time_to_poison_ms": summary(delays)}
+    ns(victim, "ip neigh flush dev eth0", check=False)
+    return res
+
+
+def environment():
+    return {"kernel": sh("uname -r").strip(), "iproute2": sh("ip -V", check=False).strip(),
+            "os": sh("cat /etc/os-release | grep PRETTY_NAME", check=False).strip(),
+            "cpus": os.cpu_count(), "ping": sh("ping -V 2>&1 | head -1", check=False).strip(),
+            "tcpdump": sh("tcpdump --version 2>&1 | head -1", check=False).strip(),
+            "date_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())}
+
+
+def main():
+    results = {"environment": environment(), "runs": []}
+    for snooping in (0, 1):
+        for n in (10, 50, 100, 250):
+            print(f"setup n={n} snooping={snooping}", flush=True)
+            setup(n, snooping)
+            run = {"n": n, "mld_snooping": snooping, "M1": m1_latency(n), "M3": m3_load(n)}
+            if n == 10 and snooping == 0:
+                run["M2"] = m2_bytes()
+                run["M6"] = m6_spoof()
+                run["M5"] = m5_startup()
+            results["runs"].append(run)
+            json.dump(results, open(os.path.join(OUT, "raw.json"), "w"), indent=2)
+    teardown()
+    print("done", flush=True)
+
+
+if __name__ == "__main__":
+    main()
