@@ -62,7 +62,7 @@ def add_host(name, idx_link, v6_addr=None, v4_addr=None, dad=False):
 def setup(n, snooping):
     teardown()
     sh(f"ip link add {BR} type bridge")
-    sh(f"ip link set {BR} type bridge multicast_snooping {snooping}")
+    sh(f"ip link set {BR} type bridge mcast_snooping {snooping}")
     if snooping:
         sh(f"ip link set {BR} type bridge mcast_querier 1")
     sh(f"ip link set {BR} up")
