@@ -3,7 +3,7 @@
 
 Run as root on a disposable Linux machine (it creates and deletes namespaces and a bridge called brx):
     sudo python3 arp_nd_testbed.py <output_dir>
-Needs: iproute2, iputils-ping, tcpdump, python3-scapy.
+Needs: iproute2, iputils-ping, python3-scapy, and sniff.py in the same folder.
 
 Metrics (see Section 4.3 of the paper):
   M1 resolution latency  = RTT of first ping with empty neighbour caches minus RTT of an immediate second ping
@@ -69,6 +69,15 @@ def setup(n, snooping):
     for i in range(n):
         add_host(f"h{i}", i, v6_addr=ip6(i), v4_addr=ip4(i))
     time.sleep(3)
+    info = {"mdb_groups": None, "snoop_wait_s": 0}
+    if snooping:
+        t0 = time.monotonic()
+        while True:
+            groups = sum(1 for l in sh(f"bridge mdb show dev {BR}", check=False).splitlines() if "ff02::1:ff" in l)
+            if groups >= n or time.monotonic() - t0 > 90: break
+            time.sleep(1)
+        info = {"mdb_groups": groups, "snoop_wait_s": round(time.monotonic() - t0, 1)}
+    return info
 
 
 def mac(h):
@@ -96,20 +105,18 @@ def summary(xs):
             "ci95": 1.96 * sd / len(xs) ** 0.5}
 
 
-def capture_start(h, path, filt, inbound=False):
-    args = ["ip", "netns", "exec", h, "tcpdump", "-i", "eth0", "-p", "-n", "-U", "-w", path]
-    if inbound: args[6:6] = ["-Q", "in"]
-    p = subprocess.Popen(args + [filt], stdout=DEVNULL, stderr=DEVNULL)
+SNIFF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sniff.py")
+
+
+def capture_start(h, path):
+    p = subprocess.Popen(["ip", "netns", "exec", h, "python3", SNIFF, "eth0", path], stdout=DEVNULL, stderr=DEVNULL)
     time.sleep(1.0)
     return p
 
 
-def capture_stop(p):
-    time.sleep(0.5); p.terminate(); p.wait()
-
-
-def read_pcap(path):
-    return sh(f"tcpdump -r {path} -n -e 2>/dev/null", check=False).splitlines()
+def capture_stop(p, path):
+    time.sleep(0.5); p.terminate(); p.wait(timeout=10)
+    return json.load(open(path))
 
 
 def snmp6(h, key):
@@ -139,20 +146,15 @@ def m1_latency(n, trials=100):
 def m2_bytes():
     out = {}
     for v6 in (False, True):
-        path = f"/tmp/m2_{'nd' if v6 else 'arp'}.pcap"
+        path = f"/tmp/m2_{'nd' if v6 else 'arp'}.json"
         flush("h0", v6); flush("h1", v6)
-        p = capture_start("h0", path, "icmp6 or arp")
+        p = capture_start("h0", path)
         ping("h0", ip6(1) if v6 else ip4(1), v6)
-        capture_stop(p)
-        lines = read_pcap(path)
-        pick = (lambda l: "neighbor solicitation" in l or "neighbor advertisement" in l) if v6 else (lambda l: "ARP," in l)
-        frames = []
-        for l in lines:
-            if pick(l):
-                m = re.search(r"length (\d+):", l)
-                kind = ("NS" if "solicitation" in l else "NA") if v6 else ("request" if "Request" in l else "reply")
-                frames.append({"kind": kind, "length": int(m.group(1)) if m else None})
-        out["ND" if v6 else "ARP"] = frames
+        fr = capture_stop(p, path)
+        keep = ("ns", "na") if v6 else ("arp_request", "arp_reply")
+        names = {"ns": "NS", "na": "NA", "arp_request": "request", "arp_reply": "reply"}
+        out["ND" if v6 else "ARP"] = [{"kind": names[f["kind"]], "length": f["len"],
+                                       "direction": "sent" if f["outgoing"] else "received"} for f in fr if f["kind"] in keep]
     return out
 
 
@@ -163,19 +165,19 @@ def m3_load(n, observers=(1, 2, 3)):
         flush("h0", v6)
         for o in observers: flush(f"h{o}", v6)
         before = {o: snmp6(f"h{o}", "Icmp6InNeighborSolicits") for o in observers}
-        caps = {o: capture_start(f"h{o}", f"/tmp/m3_{o}.pcap", "icmp6 or arp", inbound=True) for o in observers}
+        caps = {o: capture_start(f"h{o}", f"/tmp/m3_{o}.json") for o in observers}
         fails = 0
         for t in range(1, n):
             if ping("h0", ip6(t) if v6 else ip4(t), v6, wait=1) is None: fails += 1
-        for p in caps.values(): capture_stop(p)
+        got = {o: capture_stop(p, f"/tmp/m3_{o}.json") for o, p in caps.items()}
         per = {}
         for o in observers:
-            lines = read_pcap(f"/tmp/m3_{o}.pcap")
+            inc = [f for f in got[o] if not f["outgoing"]]
             if v6:
-                arriving = sum(1 for l in lines if "neighbor solicitation" in l)
+                arriving = sum(1 for f in inc if f["kind"] == "ns")
                 processed = snmp6(f"h{o}", "Icmp6InNeighborSolicits") - before[o]
             else:
-                arriving = sum(1 for l in lines if "ARP," in l and "Request" in l)
+                arriving = sum(1 for f in inc if f["kind"] == "arp_request")
                 processed = arriving          # every ARP broadcast is passed to arp_rcv
             per[f"h{o}"] = {"requests_arriving": arriving, "requests_processed_by_stack": processed}
         res["ND" if v6 else "ARP"] = {"per_observer": per, "ping_failures": fails, "targets": n - 1}
@@ -206,10 +208,10 @@ def m5_startup(trials=20):
 
 # ---------------------------------------------------------------- M6 spoofing
 SCAPY_ARP = ("from scapy.all import Ether,ARP,sendp; "
-             "sendp(Ether(dst='{vm}',src='{am}')/ARP(op=2,psrc='{sip}',hwsrc='{am}',pdst='{vip}',hwdst='{vm}'),iface='eth0',verbose=0)")
+             "sendp(Ether(dst='{vm}',src='{am}')/ARP(op=2,psrc='{sip}',hwsrc='{am}',pdst='{vip}',hwdst='{vm}'),iface='eth0',verbose=0); import time; print(repr(time.time()))")
 SCAPY_NA = ("from scapy.all import Ether,IPv6,ICMPv6ND_NA,ICMPv6NDOptDstLLAddr,sendp; "
             "sendp(Ether(dst='{vm}',src='{am}')/IPv6(src='{sip}',dst='{vip}',hlim=255)/"
-            "ICMPv6ND_NA(tgt='{sip}',R=0,S=0,O=1)/ICMPv6NDOptDstLLAddr(lladdr='{am}'),iface='eth0',verbose=0)")
+            "ICMPv6ND_NA(tgt='{sip}',R=0,S=0,O=1)/ICMPv6NDOptDstLLAddr(lladdr='{am}'),iface='eth0',verbose=0); import time; print(repr(time.time()))")
 
 
 def m6_spoof(trials=20):
@@ -229,17 +231,17 @@ def m6_spoof(trials=20):
                     ping(victim, sip, v6)
                 time.sleep(1.5)                            # past the ARP locktime (1 s default)
                 code = (SCAPY_NA if v6 else SCAPY_ARP).format(vm=vm, am=am, sip=sip, vip=vip)
-                t0 = time.monotonic()
-                ns(attacker, f"python3 -c \"{code}\"")
+                t_send = float(ns(attacker, f"python3 -c \"{code}\"").strip().splitlines()[-1])
                 poisoned = False
-                while time.monotonic() - t0 < 2.0:
+                while time.time() - t_send < 2.0:
                     if am in ns(victim, f"ip {fam} neigh show {sip} dev eth0", check=False):
                         poisoned = True; break
-                    time.sleep(0.005)
+                    time.sleep(0.002)
                 if poisoned:
-                    hits += 1; delays.append((time.monotonic() - t0) * 1000)
+                    hits += 1; delays.append((time.time() - t_send) * 1000)
             res[f"{'ND' if v6 else 'ARP'}_{'static_entry' if static else 'default'}"] = {
-                "poisoned": hits, "trials": trials, "time_to_poison_ms": summary(delays)}
+                "poisoned": hits, "trials": trials, "time_to_detect_ms": summary(delays),
+                "note": "time from send to the change being seen by polling (includes ~5 ms polling and process overhead)"}
     ns(victim, "ip neigh flush dev eth0", check=False)
     return res
 
@@ -257,8 +259,8 @@ def main():
     for snooping in (0, 1):
         for n in (10, 50, 100, 250):
             print(f"setup n={n} snooping={snooping}", flush=True)
-            setup(n, snooping)
-            run = {"n": n, "mld_snooping": snooping, "M1": m1_latency(n), "M3": m3_load(n)}
+            info = setup(n, snooping)
+            run = {"n": n, "mld_snooping": snooping, **info, "M1": m1_latency(n), "M3": m3_load(n)}
             if n == 10 and snooping == 0:
                 run["M2"] = m2_bytes()
                 run["M6"] = m6_spoof()
