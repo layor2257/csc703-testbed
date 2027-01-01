@@ -32,5 +32,6 @@ while not stop:
     elif et == 0x86DD and len(data) >= 55 and data[20] == 58:     # IPv6, next header ICMPv6
         kind = ICMP6.get(data[54], f"icmp6_{data[54]}")
     if kind:
-        frames.append({"kind": kind, "len": len(data), "outgoing": addr[2] == socket.PACKET_OUTGOING})
+        frames.append({"kind": kind, "len": len(data), "outgoing": addr[2] == socket.PACKET_OUTGOING,
+                       "broadcast": data[:6] == b"\xff" * 6, "multicast": bool(data[0] & 1)})
 json.dump(frames, open(sys.argv[2], "w"))

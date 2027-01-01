@@ -76,6 +76,7 @@ def setup(n, snooping):
             groups = sum(1 for l in sh(f"bridge mdb show dev {BR}", check=False).splitlines() if "ff02::1:ff" in l)
             if groups >= n or time.monotonic() - t0 > 90: break
             time.sleep(1)
+        time.sleep(20)       # Linux bridge floods until its own querier is active (query response interval, 10 s default)
         info = {"mdb_groups": groups, "snoop_wait_s": round(time.monotonic() - t0, 1)}
     return info
 
@@ -85,7 +86,14 @@ def mac(h):
 
 
 def flush(h, v6):
-    ns(h, f"ip {'-6' if v6 else '-4'} neigh flush dev eth0", check=False)
+    fam = '-6' if v6 else '-4'
+    ns(h, f"ip {fam} neigh flush dev eth0 nud all", check=False)
+
+
+def leftover(h, v6):
+    """Neighbour entries still present (other than FAILED/INCOMPLETE) after a flush."""
+    out = ns(h, f"ip {'-6' if v6 else '-4'} neigh show dev eth0", check=False)
+    return sum(1 for l in out.splitlines() if l.strip() and "FAILED" not in l and "INCOMPLETE" not in l)
 
 
 def ping(h, target, v6, wait=2):
@@ -128,17 +136,18 @@ def snmp6(h, key):
 def m1_latency(n, trials=100):
     res = {}
     for v6 in (False, True):
-        cold, warm, diff = [], [], []
+        cold, warm, diff, not_flushed = [], [], [], 0
         for _ in range(trials):
             t = random.randrange(1, n)
             flush("h0", v6); flush(f"h{t}", v6)
             target = ip6(t) if v6 else ip4(t)
+            if ns("h0", f"ip {'-6' if v6 else '-4'} neigh show {target} dev eth0", check=False).strip(): not_flushed += 1
             c = ping("h0", target, v6); w = ping("h0", target, v6)
             cold.append(c); warm.append(w)
             if c is not None and w is not None: diff.append(c - w)
         res["ND" if v6 else "ARP"] = {"cold_ms": summary(cold), "warm_ms": summary(warm),
                                       "resolution_ms": summary(diff),
-                                      "failures": sum(1 for c in cold if c is None)}
+                                      "failures": sum(1 for c in cold if c is None), "entries_not_flushed": not_flushed}
     return res
 
 
@@ -164,12 +173,18 @@ def m3_load(n, observers=(1, 2, 3)):
     for v6 in (False, True):
         flush("h0", v6)
         for o in observers: flush(f"h{o}", v6)
+        left = leftover("h0", v6)
         before = {o: snmp6(f"h{o}", "Icmp6InNeighborSolicits") for o in observers}
         caps = {o: capture_start(f"h{o}", f"/tmp/m3_{o}.json") for o in observers}
+        caps[0] = capture_start("h0", "/tmp/m3_0.json")
         fails = 0
         for t in range(1, n):
             if ping("h0", ip6(t) if v6 else ip4(t), v6, wait=1) is None: fails += 1
         got = {o: capture_stop(p, f"/tmp/m3_{o}.json") for o, p in caps.items()}
+        req = "ns" if v6 else "arp_request"
+        sent = [f for f in got[0] if f["outgoing"] and f["kind"] == req]
+        sender = {"requests_sent": len(sent), "sent_broadcast_or_multicast": sum(1 for f in sent if f["multicast"]),
+                  "sent_unicast": sum(1 for f in sent if not f["multicast"]), "entries_left_after_flush": left}
         per = {}
         for o in observers:
             inc = [f for f in got[o] if not f["outgoing"]]
@@ -180,7 +195,7 @@ def m3_load(n, observers=(1, 2, 3)):
                 arriving = sum(1 for f in inc if f["kind"] == "arp_request")
                 processed = arriving          # every ARP broadcast is passed to arp_rcv
             per[f"h{o}"] = {"requests_arriving": arriving, "requests_processed_by_stack": processed}
-        res["ND" if v6 else "ARP"] = {"per_observer": per, "ping_failures": fails, "targets": n - 1}
+        res["ND" if v6 else "ARP"] = {"per_observer": per, "sender_h0": sender, "ping_failures": fails, "targets": n - 1}
     return res
 
 
