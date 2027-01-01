@@ -76,7 +76,7 @@ def setup(n, snooping):
             groups = sum(1 for l in sh(f"bridge mdb show dev {BR}", check=False).splitlines() if "ff02::1:ff" in l)
             if groups >= n or time.monotonic() - t0 > 90: break
             time.sleep(1)
-        time.sleep(20)       # Linux bridge floods until its own querier is active (query response interval, 10 s default)
+        time.sleep(45)       # Linux bridge floods until its own querier is active; 20 s proved too short at n = 50
         info = {"mdb_groups": groups, "snoop_wait_s": round(time.monotonic() - t0, 1)}
     return info
 
@@ -137,15 +137,22 @@ def m1_latency(n, trials=100):
     res = {}
     for v6 in (False, True):
         cold, warm, diff, not_flushed = [], [], [], 0
+        obs_cap = capture_start("h1", f"/tmp/m1_{'nd' if v6 else 'arp'}_h1.json")
+        aimed_at_h1 = 0
         for _ in range(trials):
             t = random.randrange(1, n)
+            aimed_at_h1 += (t == 1)
             flush("h0", v6); flush(f"h{t}", v6)
             target = ip6(t) if v6 else ip4(t)
             if ns("h0", f"ip {'-6' if v6 else '-4'} neigh show {target} dev eth0", check=False).strip(): not_flushed += 1
             c = ping("h0", target, v6); w = ping("h0", target, v6)
             cold.append(c); warm.append(w)
             if c is not None and w is not None: diff.append(c - w)
-        res["ND" if v6 else "ARP"] = {"cold_ms": summary(cold), "warm_ms": summary(warm),
+        got = capture_stop(obs_cap, f"/tmp/m1_{'nd' if v6 else 'arp'}_h1.json")
+        req = "ns" if v6 else "arp_request"
+        seen = sum(1 for f in got if not f["outgoing"] and f["kind"] == req)
+        res["ND" if v6 else "ARP"] = {"observer_h1_requests_seen": seen, "trials_aimed_at_h1": aimed_at_h1,
+                                      "cold_ms": summary(cold), "warm_ms": summary(warm),
                                       "resolution_ms": summary(diff),
                                       "failures": sum(1 for c in cold if c is None), "entries_not_flushed": not_flushed}
     return res
